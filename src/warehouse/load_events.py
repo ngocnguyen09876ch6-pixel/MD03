@@ -56,9 +56,40 @@ class WarehouseLoader:
         # 2. Đọc payload bytes và metadata nguồn (Kafka topic, partition, offset)
         # 3. Validate dữ liệu theo từng event_type (OrderCreated / ProductViewed)
         # 4. Insert batch vào ClickHouse bảng analytics.orders hoặc analytics.product_views
-        raise NotImplementedError("Học viên cần triển khai hàm load_from_prefix")
+        list_response = self.s3_client.list_objects_v2(
+        Bucket=self.bucket_name,
+        Prefix=prefix
+        )
+        orders_batch = []
+        product_views_batch = []
+        objects = list_response.get("Contents",[])
+        for obj in objects:
+            key = obj["Key"]
 
+           
+            object_response = self.s3_client.get_object(
+                Bucket=self.bucket_name,
+                Key=key
+            )
 
+           
+            raw_bytes = object_response["Body"].read()
+            s3_metadata = object_response.get("Metadata", {})
+            source_topic = s3_metadata.get("kafka-topic")
+            source_partition = s3_metadata.get("kafka-partition")
+            source_offset = s3_metadata.get("kafka-offset")
+            event = deserialize_event(raw_bytes)
+            event_type = event.get("event_type")
+            if event_type == "OrderCreated" :
+                validate_order_created(event)
+                orders_batch.append(event)
+            elif event_type == "ProductViewed":
+                validate_product_viewed(event)
+                product_views_batch.append(event)
+            else:
+                print("unknown event")
+            
+        
 def main():
     default_s3 = os.getenv("S3_ENDPOINT_URL", "http://object-storage:8333")
     default_bucket = os.getenv("S3_BUCKET_NAME", "ecommerce-raw")
