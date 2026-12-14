@@ -109,155 +109,155 @@ class AnalyticsStore:
         return True
 
     
-def process_event_transactional(
-    self,
-    event: Dict[str, Any],
-    window_utc: str,
-    topic: str,
-    partition: int,
-    offset: int,
-) -> bool:
-    """Processes a single event transactionally with idempotency."""
+    def process_event_transactional(
+        self,
+        event: Dict[str, Any],
+        window_utc: str,
+        topic: str,
+        partition: int,
+        offset: int,
+    ) -> bool:
+        """Processes a single event transactionally with idempotency."""
 
-    # 1. Lấy dữ liệu từ event
-    event_type = event["event_type"]
-    customer_id = event["customer_id"]
-    event_id = event["event_id"]
-    event_time = event["event_time"]
+        # 1. Lấy dữ liệu từ event
+        event_type = event["event_type"]
+        customer_id = event["customer_id"]
+        event_id = event["event_id"]
+        event_time = event["event_time"]
 
-    # 2. Chuyển event_time sang UTC
-    event_time_dt = datetime.fromisoformat(
-        event_time.replace("Z", "+00:00")
-    )
+        # 2. Chuyển event_time sang UTC
+        event_time_dt = datetime.fromisoformat(
+            event_time.replace("Z", "+00:00")
+        )
 
-    if event_time_dt.tzinfo is None:
-        raise ValueError("event_time must not be naive")
+        if event_time_dt.tzinfo is None:
+            raise ValueError("event_time must not be naive")
 
-    event_time_utc = (
-        event_time_dt.astimezone(timezone.utc).isoformat()
-    )
+        event_time_utc = (
+            event_time_dt.astimezone(timezone.utc).isoformat()
+        )
 
-    # 3. Chuẩn bị dữ liệu
-    payload_json = json.dumps(event)
-    created_at_utc = datetime.now(timezone.utc).isoformat()
+        # 3. Chuẩn bị dữ liệu
+        payload_json = json.dumps(event)
+        created_at_utc = datetime.now(timezone.utc).isoformat()
 
-    # 4. Khởi tạo các giá trị tăng thêm
-    order_delta = 0
-    value_delta = 0
-    view_delta = 0
+        # 4. Khởi tạo các giá trị tăng thêm
+        order_delta = 0
+        value_delta = 0
+        view_delta = 0
 
-    if event_type == "OrderCreated":
-        order_delta = 1
-        value_delta = event["total_amount"]
+        if event_type == "OrderCreated":
+            order_delta = 1
+            value_delta = event["total_amount"]
 
-    elif event_type == "ProductViewed":
-        view_delta = 1
+        elif event_type == "ProductViewed":
+            view_delta = 1
 
-    # 5. Bắt đầu transaction
-    with self.get_connection() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+        # 5. Bắt đầu transaction
+        with self.get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
 
-        # 6. Deduplication
-        cursor = conn.execute(
+            # 6. Deduplication
+            cursor = conn.execute(
+                """
+                SELECT 1
+                FROM processed_events
+                WHERE event_id = ?
+                """,
+                (event_id,)
+            )
+
+            existing_event = cursor.fetchone()
+
+            if existing_event is not None:
+                conn.rollback()
+                return False
+
+            # 7. INSERT processed_events
+            sql = """
+                INSERT INTO processed_events (
+                    event_id,
+                    event_type,
+                    event_time_utc,
+                    window_start_utc,
+                    customer_id,
+                    topic,
+                    kafka_partition,
+                    kafka_offset,
+                    payload_json,
+                    created_at_utc
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """
-            SELECT 1
-            FROM processed_events
-            WHERE event_id = ?
-            """,
-            (event_id,)
-        )
 
-        existing_event = cursor.fetchone()
-
-        if existing_event is not None:
-            conn.rollback()
-            return False
-
-        # 7. INSERT processed_events
-        sql = """
-            INSERT INTO processed_events (
-                event_id,
-                event_type,
-                event_time_utc,
-                window_start_utc,
-                customer_id,
-                topic,
-                kafka_partition,
-                kafka_offset,
-                payload_json,
-                created_at_utc
+            conn.execute(
+                sql,
+                (
+                    event_id,
+                    event_type,
+                    event_time_utc,
+                    window_utc,
+                    customer_id,
+                    topic,
+                    partition,
+                    offset,
+                    payload_json,
+                    created_at_utc
+                )
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-        """
 
-        conn.execute(
-            sql,
-            (
-                event_id,
-                event_type,
-                event_time_utc,
-                window_utc,
-                customer_id,
-                topic,
-                partition,
-                offset,
-                payload_json,
-                created_at_utc
+            # 8. INSERT customer_minute_activity
+            sql = """
+                INSERT OR IGNORE INTO customer_minute_activity (
+                    window_start_utc,
+                    customer_id,
+                    first_seen_utc
+                )
+                VALUES (?, ?, ?);
+            """
+
+            conn.execute(
+                sql,
+                (window_utc, customer_id, created_at_utc)
             )
-        )
 
-        # 8. INSERT customer_minute_activity
-        sql = """
-            INSERT OR IGNORE INTO customer_minute_activity (
-                window_start_utc,
-                customer_id,
-                first_seen_utc
+            # 9. UPSERT minute_metrics
+            sql = """
+                INSERT INTO minute_metrics (
+                    window_start_utc,
+                    order_count,
+                    created_order_value_vnd,
+                    product_view_count,
+                    updated_at_utc
+                )
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(window_start_utc) DO UPDATE SET
+                    order_count =
+                        order_count + excluded.order_count,
+                    created_order_value_vnd =
+                        created_order_value_vnd + excluded.created_order_value_vnd,
+                    product_view_count =
+                        product_view_count + excluded.product_view_count,
+                    updated_at_utc = excluded.updated_at_utc;
+            """
+
+            conn.execute(
+                sql,
+                (
+                    window_utc,
+                    order_delta,
+                    value_delta,
+                    view_delta,
+                    created_at_utc
+                )
             )
-            VALUES (?, ?, ?);
-        """
 
-        conn.execute(
-            sql,
-            (window_utc, customer_id, created_at_utc)
-        )
+            # 10. Commit transaction
+            conn.commit()
 
-        # 9. UPSERT minute_metrics
-        sql = """
-            INSERT INTO minute_metrics (
-                window_start_utc,
-                order_count,
-                created_order_value_vnd,
-                product_view_count,
-                updated_at_utc
-            )
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(window_start_utc) DO UPDATE SET
-                order_count =
-                    order_count + excluded.order_count,
-                created_order_value_vnd =
-                    created_order_value_vnd + excluded.created_order_value_vnd,
-                product_view_count =
-                    product_view_count + excluded.product_view_count,
-                updated_at_utc = excluded.updated_at_utc;
-        """
+            return True
 
-        conn.execute(
-            sql,
-            (
-                window_utc,
-                order_delta,
-                value_delta,
-                view_delta,
-                created_at_utc
-            )
-        )
-
-        # 10. Commit transaction
-        conn.commit()
-
-        return True
-
-        
+            
     def get_dashboard_metrics(self) -> List[Dict[str, Any]]:
         with self.get_connection() as conn:
             cursor = conn.execute("SELECT * FROM dashboard_minute ORDER BY window_start_utc ASC;")
